@@ -14,13 +14,15 @@ formulacion_entera (cant_ij = unidades enviadas de i a j)
              cant_ij <= D_j open_i               para todo i, j
 
 formulacion_real (x_ij = proporción de la demanda de j que sale de i)
-    Versión "fraccionaria":
+    Asignación "fraccionaria", versión "debil":
         min  sum_i F_i open_i + sum_i sum_j C_ij x_ij
         s.a. x_ij >= 0                           para todo i, j
              sum_j D_j x_ij <= Q_i open_i        para todo i   (capacidad)
              sum_i x_ij = 1                      para todo j   (demanda)
              x_ij real, open_i binaria
-    Versión "unica": la anterior con x_ij binaria (sin la no negatividad explícita).
+    Asignación "unica": la anterior con x_ij binaria (sin la no negatividad explícita).
+    Versión "fuerte" (con cualquiera de las dos asignaciones): la "debil" más
+             x_ij <= open_i                      para todo i, j
 
 Ejemplo:
     from lector_instancias import leer_instancia
@@ -28,7 +30,7 @@ Ejemplo:
 
     inst = leer_instancia("instancias/capa.txt", 8000)
     modelo, res = formulacion_entera(inst, version="fuerte", tiempo_limite=600)
-    modelo, res = formulacion_real(inst, version="unica", tiempo_limite=600)
+    modelo, res = formulacion_real(inst, asignacion="unica", version="fuerte", tiempo_limite=600)
 """
 
 from __future__ import annotations
@@ -41,7 +43,7 @@ from gurobipy import GRB
 from lector_instancias import Instancia, leer_instancia
 
 VERSIONES_ENTERA = ("debil", "fuerte")
-VERSIONES_PROPORCIONES = ("fraccionaria", "unica")
+ASIGNACIONES = ("fraccionaria", "unica")
 
 
 def _entorno_silencioso() -> gp.Env:
@@ -171,7 +173,8 @@ def formulacion_entera(
 
 def formulacion_real(
     inst: Instancia,
-    version: str = "fraccionaria",
+    asignacion: str = "fraccionaria",
+    version: str = "debil",
     tiempo_limite: float | None = None,
     verbose: bool = True,
 ) -> tuple[gp.Model, dict]:
@@ -179,7 +182,8 @@ def formulacion_real(
 
     Parámetros:
         inst: instancia leída con leer_instancia.
-        version: "fraccionaria" (x_ij real >= 0) o "unica" (x_ij binaria).
+        asignacion: "fraccionaria" (x_ij real >= 0) o "unica" (x_ij binaria).
+        version: "debil" o "fuerte" (agrega x_ij <= open_i para todo i, j).
         tiempo_limite: segundos totales para construir y resolver (el TimeLimit de
             Gurobi es este valor menos el tiempo de construcción). None = sin límite.
         verbose: si es True, se muestra el log de la optimización.
@@ -188,18 +192,21 @@ def formulacion_real(
     nodos explorados del branch-and-bound, depósitos abiertos (numerados desde 1)
     y proporciones x_ij distintas de cero (si hay solución).
     """
-    if version not in VERSIONES_PROPORCIONES:
+    if asignacion not in ASIGNACIONES:
         raise ValueError(
-            f"version tiene que ser una de {VERSIONES_PROPORCIONES} (se pasó {version!r})."
+            f"asignacion tiene que ser una de {ASIGNACIONES} (se pasó {asignacion!r})."
         )
+    if version not in VERSIONES_ENTERA:
+        raise ValueError(f"version tiene que ser una de {VERSIONES_ENTERA} (se pasó {version!r}).")
 
     t0 = time.perf_counter()
     I = range(inst.m)
     J = range(inst.n)
 
-    modelo = _nuevo_modelo(f"CWLP_{inst.nombre}_{version}", verbose)
+    etiqueta = f"{asignacion}-{version}"
+    modelo = _nuevo_modelo(f"CWLP_{inst.nombre}_{etiqueta}", verbose)
 
-    if version == "fraccionaria":
+    if asignacion == "fraccionaria":
         x = modelo.addVars(I, J, vtype=GRB.CONTINUOUS, lb=0, name="x")
     else:
         x = modelo.addVars(I, J, vtype=GRB.BINARY, name="x")
@@ -217,9 +224,12 @@ def formulacion_real(
     )
     modelo.addConstrs((x.sum("*", j) == 1 for j in J), name="demanda")
 
+    if version == "fuerte":
+        modelo.addConstrs((x[i, j] <= open_[i] for i in I for j in J), name="apertura")
+
     t_construccion = _resolver(modelo, t0, tiempo_limite, verbose)
 
-    resultado = _resultado_base(modelo, inst, version, open_, t_construccion)
+    resultado = _resultado_base(modelo, inst, etiqueta, open_, t_construccion)
     resultado["proporciones"] = (
         {(i, j): x[i, j].X for i in I for j in J if x[i, j].X > 1e-9}
         if modelo.SolCount > 0
@@ -231,23 +241,38 @@ def formulacion_real(
 if __name__ == "__main__":
     import sys
 
-    versiones = VERSIONES_ENTERA + VERSIONES_PROPORCIONES
+    uso = (
+        "Uso: py -3.13 modelos.py <ruta> [debil|fuerte] [capacidad|-] [tiempo_limite]\n"
+        "     py -3.13 modelos.py <ruta> fraccionaria|unica [debil|fuerte] [capacidad|-] [tiempo_limite]\n"
+        "     py -3.13 modelos.py instancias/cap41.txt fuerte\n"
+        "     py -3.13 modelos.py instancias/capa.txt fraccionaria fuerte 8000 600"
+    )
     if len(sys.argv) < 2:
-        print(f"Uso: py -3.13 modelos.py <ruta> [{'|'.join(versiones)}] [capacidad|-] [tiempo_limite]")
-        print("     py -3.13 modelos.py instancias/cap41.txt fuerte")
-        print("     py -3.13 modelos.py instancias/capa.txt unica 8000 600")
+        print(uso)
         sys.exit(1)
     ruta = sys.argv[1]
-    version = sys.argv[2] if len(sys.argv) > 2 else "debil"
-    cap = float(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] != "-" else None
-    limite = float(sys.argv[4]) if len(sys.argv) > 4 else None
+    args = sys.argv[2:]
 
-    if version not in versiones:
-        print(f"version tiene que ser una de {versiones} (se pasó {version!r}).")
+    if args and args[0] in ASIGNACIONES:
+        asignacion = args.pop(0)
+        version = args.pop(0) if args and args[0] in VERSIONES_ENTERA else "debil"
+    else:
+        asignacion = None
+        version = args.pop(0) if args else "debil"
+    cap = float(args[0]) if len(args) > 0 and args[0] != "-" else None
+    limite = float(args[1]) if len(args) > 1 else None
+
+    if version not in VERSIONES_ENTERA:
+        print(f"version tiene que ser una de {VERSIONES_ENTERA} (se pasó {version!r}).")
+        print(uso)
         sys.exit(1)
-    funcion = formulacion_entera if version in VERSIONES_ENTERA else formulacion_real
 
-    _, r = funcion(leer_instancia(ruta, cap), version, limite, verbose=False)
+    inst = leer_instancia(ruta, cap)
+    if asignacion is None:
+        _, r = formulacion_entera(inst, version, limite, verbose=False)
+    else:
+        _, r = formulacion_real(inst, asignacion, version, limite, verbose=False)
+
     print(f"{r['instancia']} ({r['version']}): estado {r['estado']}")
     print(f"  construcción {r['tiempo_construccion']:.2f} s, resolución {r['tiempo_resolucion']:.2f} s, "
           f"nodos {r['nodos']}")
