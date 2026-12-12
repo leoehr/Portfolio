@@ -44,6 +44,7 @@ from lector_instancias import Instancia, leer_instancia
 
 VERSIONES_ENTERA = ("debil", "fuerte")
 ASIGNACIONES = ("fraccionaria", "unica")
+MIP_GAP = 1e-8  # MIPGap fijo para todos los modelos
 
 
 def _entorno_silencioso() -> gp.Env:
@@ -68,6 +69,9 @@ def _imprimir_log(modelo: gp.Model, donde: int) -> None:
 def _nuevo_modelo(nombre: str, verbose: bool) -> gp.Model:
     modelo = gp.Model(nombre, env=_entorno_silencioso())
     modelo.Params.OutputFlag = 1 if verbose else 0
+    # Tolerancia relativa de optimalidad: Gurobi declara óptimo cuando
+    # |cota - incumbente| / |incumbente| <= MIPGap (por defecto 1e-4).
+    modelo.Params.MIPGap = MIP_GAP
     return modelo
 
 
